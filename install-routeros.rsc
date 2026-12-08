@@ -17,6 +17,14 @@
 # uses another compose file.
 
 :local say do={ :put ("SAMM | " . $1) }
+# SAMM's containers among those given, by name. Never a pattern match (find where name~...) on /container here:
+# on a router without the container package yet (every new router) RouterOS refuses the WHOLE script with a
+# syntax error before step 1 runs (#194).
+:local onlysamm do={
+    :local r [:toarray ""]
+    :foreach c in=$1 do={ :if ([:typeof [:find [/container get $c name] "samm"]] != "nil") do={ :set r ($r, $c) } }
+    :return $r
+}
 :global SAMMMINGB
 :global SAMMCOMPOSE
 
@@ -39,13 +47,15 @@ $say "One-link install for MikroTik. Checking this router..."
 :local suffix ""
 :if ($arch = "arm64") do={ :set suffix "-arm64" } else={
     :if ($arch != "x86_64") do={
-        $say ("This router's CPU (" . $arch . ") cannot run SAMM. It needs an arm64 router (RB5009, hAP ax2/ax3, CCR2004/2116/2216, L009...) or x86 / CHR.")
+        $say ("This router's CPU (" . $arch . ") cannot run SAMM. It needs an arm64 router with 4 GB of memory or more (CCR2004, CCR2116, CCR2216) or x86 / CHR.")
         :error "SAMM: unsupported CPU"
     }
 }
 :local mem [/system resource get total-memory]
-:if ($mem < 1000000000) do={
-    $say ("This router has " . ($mem / 1048576) . " MB of memory; SAMM needs at least 1 GB (2 GB or more recommended).")
+# SAMM's containers need about 3 GB together; on 1-2 GB they are killed for memory while the database is set up
+# and never come back (#194, 2026-12-08). 4 GB routers report a little under 4 GB, so the floor is 3 GB.
+:if ($mem < 3000000000) do={
+    $say ("This router has " . ($mem / 1048576) . " MB of memory; SAMM needs at least 3 GB (a 4 GB router: CCR2004, CCR2116, CCR2216, or x86 / CHR). On a smaller router, run SAMM on a small Linux box or VM next to it.")
     :error "SAMM: not enough memory"
 }
 $say ("RouterOS " . $v . ", " . $arch . ", " . ($mem / 1048576) . " MB memory: OK")
@@ -195,8 +205,21 @@ $say ("Disk: " . $mp . " (" . [$gb $best] . " GB, ext4): OK")
         $say "The SAMM app was switched off; it is on now."
     } else={
         $say "The SAMM app is already installed; checking it."
+        # A part that stopped (out of memory, a crash, a power cut while starting) is started again now.
+        :local st 0
+        :foreach c in=[$onlysamm [/container find where stopped]] do={ :do { /container start $c; :set st ($st + 1) } on-error={} }
+        :if ($st > 0) do={ $say ("Started " . $st . " stopped part(s) of SAMM again.") }
     }
 }
+
+# ---- 6b. Keep SAMM running --------------------------------------------------------------------------------------
+# RouterOS never restarts an app container that stopped, so one crash, out-of-memory kill or power cut while it
+# starts left SAMM down for good (#194, 2026-12-08). Every minute, while the app is switched on, start any SAMM
+# container that is stopped. A running container is never touched; switching the app off stops the watchdog too.
+/system script remove [find where name="samm-watchdog"]
+/system script add name=samm-watchdog source=":if ([:len [/app find where name=\"samm\" and !disabled]] > 0) do={ :foreach c in=[/container find where stopped] do={ :if ([:typeof [:find [/container get \$c name] \"samm\"]] != \"nil\") do={ :do { /container start \$c } on-error={} } } }"
+/system scheduler remove [find where name="samm-watchdog"]
+/system scheduler add name=samm-watchdog start-time=startup interval=1m on-event="/system script run samm-watchdog"
 
 # ---- 7. Wait for the panel --------------------------------------------------------------------------------------
 # Never touch the containers while they start (even switching their logging on restarts them).
@@ -218,8 +241,8 @@ $say ("Disk: " . $mp . " (" . [$gb $best] . " GB, ext4): OK")
         :local st ""
         :do { :set st [/app get [find where name="samm"] status] } on-error={}
         # A container with a passing health check shows as healthy, not running: count both.
-        :local n ([:len [/container find where name~"samm" and running]] + [:len [/container find where name~"samm" and healthy]])
-        :local all [:len [/container find where name~"samm"]]
+        :local n ([:len [$onlysamm [/container find where running]]] + [:len [$onlysamm [/container find where healthy]]])
+        :local all [:len [$onlysamm [/container find]]]
         :if (($tries % 4) = 1) do={ $say ("Starting... " . $n . "/" . $all . " parts running " . $st . " (" . ($tries / 2) . " min)") }
         :delay 30s
     }
@@ -228,6 +251,13 @@ $say ("Disk: " . $mp . " (" . [$gb $best] . " GB, ext4): OK")
 :foreach a in=[/ip address find where !dynamic and !disabled] do={
     :if ([:len $lan] = 0) do={ :local x [/ip address get $a address]; :set lan [:pick $x 0 [:find $x "/"]] }
 }
+:if ([:len $lan] = 0) do={
+    # Only a DHCP address (a router behind another one): show that one.
+    :foreach a in=[/ip address find where !disabled] do={
+        :if ([:len $lan] = 0) do={ :local x [/ip address get $a address]; :set lan [:pick $x 0 [:find $x "/"]] }
+    }
+}
+:if ([:len $lan] = 0) do={ :set lan "<this router's address>" }
 :if ($up) do={
     $say "SAMM is running."
     $say ("Panel:  http://" . $lan . ":8000/admin     (first login admin / admin - change it)")
